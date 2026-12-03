@@ -1,0 +1,36 @@
+name: "Test: BuildFence baseline from previous run"
+
+# baseline-from: previous-run on the single-step action. The first run on a
+# branch seeds the baseline; later runs must log "baseline from previous run #N".
+# Separate from the main-features workflow so its success alone decides
+# whether the next run finds a baseline.
+#
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['test/main-*']
+    paths:
+      - '.github/workflows/test-buildfence-baseline-previous-run.yml'
+      - '.github/triggers/previous-run.txt'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  previous-run:
+    name: "Native proxy (baseline-from: previous-run)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "BuildFence (monitor, previous-run baseline)"
+        uses: ai-avimiot/buildfence/native-proxy/action@v4
+        with:
+          mode: monitor
+          baseline-from: previous-run
+          github-token: ${{ github.token }}
+
+      - name: "Traffic"
+        run: curl -sS -o /dev/null --max-time 15 https://api.github.com/ || true

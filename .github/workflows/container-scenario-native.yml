@@ -1,0 +1,46 @@
+name: "Test: Container build step — native-proxy blind spot"
+
+# Demonstrates a known limitation: native-proxy mode captures HOST egress, but
+# NOT traffic from inside containers that a build step launches itself (the AWS
+# CDK "build a Lambda in Docker" pattern). Run manually and compare the report.
+#
+# Single-step action: it sets up monitoring and, in its teardown post-step,
+# generates the report AND uploads it as the `network-report` artifact — no
+# separate upload step needed (requires buildfence >= v1.0.3).
+#
+# Requires ai-avimiot/buildfence@latest to be published.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  container-scenario:
+    name: "Host egress captured, container egress not"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Pull the bundling image BEFORE monitoring starts, so the demo focuses on
+      # the container's own egress rather than the Docker daemon's image pull.
+      - name: Pre-pull bundling image (before monitoring)
+        run: docker pull python:3.12-alpine
+
+      - name: BuildFence (transparent + DNS, monitor)
+        uses: ai-avimiot/buildfence/native-proxy/action@latest
+        with:
+          # No policy-file → auto-resolve .github/buildfence/common + per-pipeline
+          mode: monitor
+          artifact-name: container-scenario-report
+
+      - name: "Host egress (CAPTURED): curl httpbin"
+        run: curl -s https://httpbin.org/ip
+
+      - name: "Container egress (NOT captured): CDK-style Docker bundling"
+        run: bash container-bundling/bundle.sh
+
+      - name: Note
+        if: always()
+        run: |
+          echo "Download the 'container-scenario-report' artifact (uploaded automatically"
+          echo "by the action's teardown). Expect: the host curl to httpbin.org is listed,"
+          echo "but NOT the container's pip install from pypi.org / files.pythonhosted.org."

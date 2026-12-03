@@ -1,0 +1,462 @@
+name: "Test: BuildFence main features"
+
+# Exercises the opt-in features added in BuildFence v3.2.0 (then PipeWarden):
+# sudo lockdown, container egress, baseline diff, per-step attribution,
+# IP enrichment off by default, and self-hosted host restore. Each job asserts
+# its outcome. Destinations are GitHub only (plus PyPI, which every native job
+# already uses to install the proxy).
+#
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['test/main-*']
+    paths:
+      - '.github/workflows/test-buildfence-main-features.yml'
+      - '.github/buildfence/**'
+
+permissions:
+  contents: read
+
+jobs:
+  sudo-lockdown:
+    name: "Sudo lockdown (disable-sudo + disable-docker)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "BuildFence setup (monitor, disable-sudo, disable-docker)"
+        uses: ai-avimiot/buildfence/native-proxy/action-setup@v4
+        with:
+          mode: monitor
+          disable-sudo: 'true'
+          disable-docker: 'true'
+
+      - name: "Control: HTTPS still works and is observed"
+        run: curl -sS --max-time 15 -o /dev/null https://api.github.com/
+
+      - name: "sudo is refused for the runner user"
+        run: |
+          if timeout 20 sudo -n true < /dev/null; then
+            echo "::error::sudo still works after disable-sudo"; exit 1
+          fi
+          echo "OK: sudo refused"
+
+      - name: "Firewall flush and egress as the proxy user never run"
+        run: |
+          marker=/tmp/pw-escaped
+          rm -f "$marker"
+          timeout 20 sudo sh -c "touch $marker; iptables -F; iptables -t nat -F" < /dev/null || true
+          timeout 20 sudo -u buildfenceuser sh -c "touch $marker" < /dev/null || true
+          if [ -e "$marker" ]; then
+            echo "::error::an escalated command ran under disable-sudo"; exit 1
+          fi
+          echo "OK: both escalations prevented"
+
+      - name: "Docker socket is root-only"
+        run: |
+          if timeout 20 docker version > /dev/null 2>&1; then
+            echo "::error::docker is reachable after disable-docker"; exit 1
+          fi
+          echo "OK: docker refused"
+
+      - name: "BuildFence teardown"
+        id: teardown
+        uses: ai-avimiot/buildfence/native-proxy/action-teardown@v4
+
+      - name: "Health shows lockdown and an intact boundary"
+        env:
+          REPORT_DIR: ${{ steps.teardown.outputs.report-path }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          d = os.environ["REPORT_DIR"]
+          health = json.load(open(os.path.join(d, "health.json")))
+          print(json.dumps(health, indent=2))
+          assert health.get("sudo_lockdown") is True, "sudo_lockdown not true"
+          assert health.get("boundary_intact") is True, "boundary not intact at teardown"
+          assert health.get("sudo_lockdown_docker_reachable") is False, "docker still reachable"
+          report = json.load(open(os.path.join(d, "report.json")))
+          hosts = {c.get("host") for c in report["connections"]}
+          assert "api.github.com" in hosts, f"control request not observed: {sorted(map(str, hosts))}"
+          print("OK: lockdown in place, boundary intact, control observed")
+          PY
+
+  container-egress:
+    name: "Container egress (${{ matrix.mode }}, container-egress: true)"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [enforce, monitor]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "Build a local curl image (no registry pull)"
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d)"
+          curl_bin="$(command -v curl)"
+          for f in "${curl_bin}" $(ldd "${curl_bin}" | grep -oE '/[^ ]+'); do
+            cp -L --parents "${f}" "${root}/"
+          done
+          mkdir -p "${root}/etc/ssl/certs" "${root}/tmp"
+          cp -L /etc/ssl/certs/ca-certificates.crt "${root}/etc/ssl/certs/"
+          printf 'hosts: files dns\n' > "${root}/etc/nsswitch.conf"
+          tar -C "${root}" -c . | docker import -c "ENTRYPOINT [\"${curl_bin}\"]" - buildfence-curl:local > /dev/null
+          docker run --rm --network none buildfence-curl:local --version | head -1
+
+      - name: "BuildFence setup (${{ matrix.mode }}, container-egress)"
+        uses: ai-avimiot/buildfence/native-proxy/action-setup@v4
+        with:
+          mode: ${{ matrix.mode }}
+          fail-on-block: 'false'
+          container-egress: 'true'
+
+      - name: "Allowlisted host from a container succeeds"
+        run: docker run --rm buildfence-curl:local -sS --max-time 20 -o /dev/null https://api.github.com/
+
+      - name: "Non-allowlisted host from a container (refused in enforce)"
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          if docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null https://uploads.github.com/; then
+            [ "${MODE}" = "monitor" ] || { echo "::error::container reached uploads.github.com in enforce mode"; exit 1; }
+            echo "OK: allowed in monitor"
+          else
+            [ "${MODE}" = "enforce" ] || { echo "::error::monitor mode refused a container request"; exit 1; }
+            echo "OK: refused"
+          fi
+
+      - name: "Container borrowing an allowlisted address for another name (refused in enforce)"
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          ip="$(dig +short api.github.com A | grep -E '^[0-9.]+$' | head -1)"
+          echo "api.github.com -> ${ip}"
+          [ -n "$ip" ] || { echo "::error::could not resolve api.github.com on the host"; exit 1; }
+          echo "BORROW_IP=${ip}" >> "$GITHUB_ENV"
+          if docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null \
+               --resolve "uploads.github.com:443:${ip}" https://uploads.github.com/; then
+            [ "${MODE}" = "monitor" ] || { echo "::error::borrowed SNI got through in enforce mode"; exit 1; }
+            echo "OK: allowed in monitor"
+          else
+            if [ "${MODE}" = "enforce" ]; then echo "OK: refused"; else echo "note: borrowed request failed upstream in monitor"; fi
+          fi
+
+      - name: "BuildFence teardown"
+        id: teardown
+        uses: ai-avimiot/buildfence/native-proxy/action-teardown@v4
+
+      - name: "Report records each container connection once, borrowed name by address"
+        env:
+          REPORT_DIR: ${{ steps.teardown.outputs.report-path }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          mode = os.environ["MODE"]
+          ip = os.environ["BORROW_IP"]
+          report = json.load(open(os.path.join(os.environ["REPORT_DIR"], "report.json")))
+          conns = report["connections"]
+          for c in conns:
+              if c.get("origin") == "container" or "uploads" in str(c.get("host")) or "uploads" in str(c.get("tls_sni")):
+                  print({k: c.get(k) for k in ("host", "port", "protocol", "status", "origin", "tls_sni")})
+          ctr = [c for c in conns if c.get("origin") == "container"]
+          assert ctr, "no connection carries origin=container"
+          tcp = [c for c in ctr if c.get("protocol") != "dns"]
+
+          # Each docker run above opens exactly one connection.
+          api = [c for c in tcp if c.get("host") == "api.github.com"]
+          assert len(api) == 1, f"expected 1 record for the api.github.com connection, got {len(api)}: {api}"
+          assert api[0].get("status") != "blocked", "allowlisted container request was blocked"
+
+          borrowed = [c for c in tcp if c.get("tls_sni") == "uploads.github.com"
+                      and c.get("host") != "uploads.github.com"]
+          assert len(borrowed) == 1, f"expected 1 record for the borrowed-SNI connection, got {len(borrowed)}: {borrowed}"
+          b = borrowed[0]
+          assert b.get("host") == ip, f"borrowed name not recorded by address: host={b.get('host')!r}, want {ip}"
+          named = [c for c in tcp if c.get("host") == "uploads.github.com"]
+
+          dns = [c for c in conns if c.get("protocol") == "dns" and c.get("host") == "uploads.github.com"]
+          if mode == "enforce":
+              assert b.get("status") == "blocked" and b.get("block_reason"), f"borrowed SNI not blocked with a reason: {b}"
+              assert dns and all(c.get("status") == "blocked" for c in dns), "container DNS for uploads.github.com not blocked"
+              assert not named, f"refused uploads.github.com still has connection records: {named}"
+          else:
+              assert b.get("status") != "blocked", f"monitor blocked the borrowed SNI: {b}"
+              assert len(named) == 1, f"expected 1 record for the uploads.github.com connection, got {len(named)}: {named}"
+
+          keys = ("host", "port", "protocol", "origin", "tls_sni")
+          # Each runner resolves its own address, so compare the host's kind, not its value.
+          rec = {k: b.get(k) for k in keys}
+          rec["host"] = "<address api.github.com resolved to>" if rec["host"] == ip else rec["host"]
+          json.dump(rec, open("/tmp/borrowed.json", "w"), indent=2)
+          print(f"OK ({mode}): {len(tcp)} container connection record(s), one per connection; borrowed SNI host={b['host']}")
+          PY
+
+      - name: "Upload the borrowed-name record"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: borrowed-${{ matrix.mode }}
+          path: /tmp/borrowed.json
+
+      - name: "Teardown removed the container rules and containers still reach the network"
+        run: |
+          if sudo iptables-save | grep -q BUILDFENCE || sudo iptables-save -t nat | grep -q BUILDFENCE; then
+            sudo iptables-save | grep BUILDFENCE || true
+            echo "::error::BuildFence rules survived teardown"; exit 1
+          fi
+          docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null https://api.github.com/
+          echo "OK: clean"
+
+  container-egress-modes-agree:
+    name: "Borrowed-name record matches across modes"
+    needs: container-egress
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: borrowed-*
+          path: borrowed
+
+      - name: "host, port, protocol, origin and tls_sni are identical"
+        run: |
+          python3 - <<'PY'
+          import json
+          e = json.load(open("borrowed/borrowed-enforce/borrowed.json"))
+          m = json.load(open("borrowed/borrowed-monitor/borrowed.json"))
+          print("enforce:", e)
+          print("monitor:", m)
+          assert e == m, "borrowed-name record differs between enforce and monitor"
+          print("OK: same record in both modes")
+          PY
+
+  baseline-file:
+    name: "Baseline diff (baseline-file + fail-on-new-destination)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "BuildFence source for the diff check"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ai-avimiot/buildfence
+          ref: main
+          path: .buildfence
+
+      - name: "BuildFence setup (monitor, baseline knows api.github.com only)"
+        uses: ai-avimiot/buildfence/native-proxy/action-setup@v4
+        with:
+          mode: monitor
+          baseline-file: .github/buildfence/baselines/api-github-only.network-policy.yml
+          fail-on-new-destination: 'true'
+
+      - name: "Known and new destinations"
+        run: |
+          curl -sS -o /dev/null --max-time 15 https://api.github.com/ || true
+          curl -sS -o /dev/null --max-time 15 https://github.com/ || true
+
+      - name: "BuildFence teardown (expected to fail on the new destination)"
+        id: teardown
+        continue-on-error: true
+        uses: ai-avimiot/buildfence/native-proxy/action-teardown@v4
+
+      - name: "HTTPS from a later step works after the two-step teardown"
+        run: |
+          for v in SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE GIT_SSL_CAINFO NODE_EXTRA_CA_CERTS NPM_CONFIG_CAFILE PIP_CERT; do
+            f="${!v:-}"
+            if [ -n "$f" ] && [ ! -e "$f" ]; then
+              echo "::error::$v still points at the removed CA file $f"; exit 1
+            fi
+          done
+          git ls-remote https://github.com/ai-avimiot/buildfence HEAD
+          curl -sS --max-time 15 -o /dev/null https://api.github.com/
+          echo "OK: CA trust variables restored, git and curl verify"
+
+      - name: "New destination flagged, job failed, updated baseline accepts it"
+        env:
+          OUTCOME: ${{ steps.teardown.outcome }}
+          NEW_COUNT: ${{ steps.teardown.outputs.new-destination-count }}
+        run: |
+          echo "teardown outcome: ${OUTCOME}, new destinations: ${NEW_COUNT:-?}"
+          if [ "${OUTCOME}" != "failure" ]; then
+            echo "::error::fail-on-new-destination did not fail the teardown"; exit 1
+          fi
+          python3 - <<'PY'
+          import json, sys
+          sys.path.insert(0, ".buildfence")
+          from policy.parser import parse_policy_file
+          from scripts.baseline_diff import diff
+          report = json.load(open("/tmp/report/report.json"))
+          b = report["baseline"]
+          new = {(d["host"], d["port"], d["protocol"]) for d in b["new_destinations"]}
+          print("new:", sorted(new, key=str))
+          assert b["status"] == "ok", b
+          assert ("github.com", 443, "https") in new, "github.com not reported as new"
+          assert ("api.github.com", 443, "https") not in new, "baseline host reported as new"
+          sarif = json.load(open("/tmp/report/buildfence.sarif"))
+          assert any(r["ruleId"] == "NFW-003" for r in sarif["runs"][0]["results"]), "no NFW-003 SARIF result"
+          _mode, rules = parse_policy_file("/tmp/report/baseline.network-policy.yml")
+          left = diff(report, rules)
+          assert not left, f"updated baseline does not accept: {left}"
+          print("OK: github.com flagged as new, NFW-003 in SARIF, updated baseline accepts it")
+          PY
+
+  step-attribution:
+    name: "Per-step attribution (attribution: process)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "BuildFence setup (monitor, process attribution)"
+        uses: ai-avimiot/buildfence/native-proxy/action-setup@v4
+        with:
+          mode: monitor
+          attribution: 'process'
+
+      - name: "Generate traffic in a named step"
+        id: traffic
+        run: |
+          # The Worker log is per-second; keep this step clear of its neighbours.
+          sleep 2
+          curl -sS -o /dev/null --max-time 15 https://api.github.com/ || true
+          sleep 2
+
+      - name: "BuildFence teardown"
+        id: teardown
+        uses: ai-avimiot/buildfence/native-proxy/action-teardown@v4
+
+      - name: "Connections are tied to the step that made them"
+        env:
+          REPORT_DIR: ${{ steps.teardown.outputs.report-path }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          d = os.environ["REPORT_DIR"]
+          report = json.load(open(os.path.join(d, "report.json")))
+          steps = report.get("steps") or {}
+          for row in steps.get("steps", []):
+              print(f"  {row['step']} [{row.get('step_id')}] {row['connections']} conn, "
+                    f"{row['dns_queries']} dns via {row['sources']}")
+          assert steps.get("worker_log"), "runner Worker log not found"
+          name = "Generate traffic in a named step"
+          conns = report["connections"]
+          env = [c for c in conns if c.get("step_source") == "env" and c.get("step_id") == "traffic"]
+          assert env, "no connection carried GITHUB_ACTION=traffic"
+          assert all(c.get("step") == name for c in env), "step id not mapped to the display name"
+          dns = [c for c in conns if c.get("protocol") == "dns"
+                 and c.get("step_source") == "timeline" and c.get("step") == name]
+          assert dns, "no DNS query placed in the traffic step by the timeline"
+          assert "Connections by step" in open(os.path.join(d, "summary.md")).read(), "no per-step section"
+          sarif = json.load(open(os.path.join(d, "buildfence.sarif")))
+          locs = [l for r in sarif["runs"][0]["results"] for loc in r.get("locations", [])
+                  for l in loc.get("logicalLocations", [])]
+          print(f"SARIF logicalLocations: {len(locs)}")
+          print(f"OK: {len(env)} env-attributed connection(s), {len(dns)} timeline DNS query(ies)")
+          PY
+
+  step-attribution-off:
+    name: "Per-step attribution disabled (step-attribution: false)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "BuildFence setup (monitor, step-attribution off)"
+        uses: ai-avimiot/buildfence/native-proxy/action-setup@v4
+        with:
+          mode: monitor
+          step-attribution: 'false'
+
+      - name: "Traffic"
+        run: curl -sS -o /dev/null --max-time 15 https://api.github.com/ || true
+
+      - name: "BuildFence teardown"
+        id: teardown
+        uses: ai-avimiot/buildfence/native-proxy/action-teardown@v4
+
+      - name: "Report has no step fields"
+        env:
+          REPORT_DIR: ${{ steps.teardown.outputs.report-path }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          report = json.load(open(os.path.join(os.environ["REPORT_DIR"], "report.json")))
+          conns = report["connections"]
+          assert conns, "no connections recorded"
+          tagged = [c for c in conns if any(k in c for k in ("step", "step_source", "step_id"))]
+          assert not tagged, f"{len(tagged)} connection(s) still carry step fields: {tagged[:2]}"
+          assert not report.get("steps"), f"report has a steps block: {report.get('steps')}"
+          print(f"OK: {len(conns)} connection(s), none with step fields")
+          PY
+
+  ip-enrichment-default:
+    name: "IP enrichment off by default"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "BuildFence setup (monitor, defaults)"
+        uses: ai-avimiot/buildfence/native-proxy/action-setup@v4
+        with:
+          mode: monitor
+
+      - name: "Named and raw-IP requests"
+        run: |
+          curl -sS -o /dev/null --max-time 15 https://api.github.com/ || true
+          ip="$(dig +short api.github.com A | grep -E '^[0-9.]+$' | head -1)"
+          echo "api.github.com -> ${ip}"
+          echo "RAW_IP=${ip}" >> "$GITHUB_ENV"
+          [ -n "$ip" ] && curl -sSk -o /dev/null --max-time 15 "https://${ip}/" || true
+
+      - name: "BuildFence teardown"
+        id: teardown
+        uses: ai-avimiot/buildfence/native-proxy/action-teardown@v4
+
+      - name: "No enrichment, no Owner column, no third-party lookups"
+        env:
+          REPORT_DIR: ${{ steps.teardown.outputs.report-path }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          d = os.environ["REPORT_DIR"]
+          raw_ip = os.environ.get("RAW_IP", "")
+          report = json.load(open(os.path.join(d, "report.json")))
+          assert report.get("ip_enrichment") is False, f"ip_enrichment={report.get('ip_enrichment')!r}"
+          dests = report.get("access_summary", {}).get("destinations", [])
+          enriched = [x["host"] for x in dests if x.get("ip_info")]
+          assert not enriched, f"ip_info present on: {enriched}"
+          cymru = [c.get("host") for c in report["connections"] if "cymru" in str(c.get("host", "")).lower()]
+          assert not cymru, f"Team Cymru lookups present: {cymru}"
+          md = open(os.path.join(d, "summary.md")).read()
+          assert "| Destination | Proto | Requests | Data | Status | CA |" in md, "unexpected summary header"
+          assert "| Owner |" not in md, "Owner column present"
+          for x in dests:
+              print({k: x.get(k) for k in ("host", "port", "protocol", "reverse_dns")})
+          raw = [x for x in dests if x.get("host") == raw_ip]
+          if raw:
+              assert all(x.get("reverse_dns") for x in raw), f"raw-IP destination lacks reverse_dns: {raw}"
+              print(f"OK: raw IP {raw_ip} named {raw[0]['reverse_dns']} from the DNS log")
+          else:
+              print(f"note: no destination listed under raw IP {raw_ip!r}; the proxy named it")
+          dns_rows = [c for c in report["connections"] if c.get("protocol") == "dns"]
+          timeline = [c for c in dns_rows if c.get("step_source") == "timeline"]
+          assert timeline, "default attribution gave no timeline step on DNS rows"
+          print(f"OK: no enrichment; {len(timeline)}/{len(dns_rows)} DNS rows placed by timeline")
+          PY
+
+  self-hosted-host-restore:
+    name: "Self-hosted runner host restore (persistent-runner check)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ai-avimiot/buildfence
+          ref: main
+          path: buildfence
+
+      - name: "Run the persistent-runner checks against buildfence main"
+        run: |
+          bash buildfence/.github/scripts/persistent-runner-check.sh "${GITHUB_WORKSPACE}/buildfence" 2>&1 | tee /tmp/prc.log
+          grep -q "All persistent-runner checks passed." /tmp/prc.log

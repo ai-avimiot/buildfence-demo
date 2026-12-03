@@ -1,0 +1,18 @@
+# Per-pipeline policy for test-buildfence-main-features.yml (merged with common).
+# uploads.github.com is deliberately absent: the container-egress job expects it blocked.
+version: "1"
+mode: monitor
+
+rules:
+  - name: "Action tarballs fetched mid-job"
+    allow:
+      domains: ["codeload.github.com"]
+      ports: [443]
+      protocols: [https]
+
+  - name: "PyPI (persistent-runner check installs the proxy)"
+    appears: sometimes
+    allow:
+      domains: ["pypi.org", "files.pythonhosted.org"]
+      ports: [443]
+      protocols: [https]

@@ -1,0 +1,55 @@
+name: Node.js CI with BuildFence (container mode)
+
+# Requires ai-avimiot/buildfence@latest to be published and its container images
+# pushed to GHCR as public packages.
+
+on:
+  push:
+    paths:
+      - 'nodejs/**'
+      - '.github/workflows/nodejs-buildfence.yml'
+  pull_request:
+    paths:
+      - 'nodejs/**'
+  workflow_dispatch:
+
+env:
+  BUILDFENCE_IMAGE: ghcr.io/ai-avimiot/buildfence:latest
+  BUILDFENCE_PROXY_IMAGE: ghcr.io/ai-avimiot/buildfence-proxy:latest
+  # BUILDFENCE_RUNNER_IMAGE intentionally omitted — falls back to
+  # catthehacker/ubuntu:act-22.04 which bundles Node.js, Python, etc.
+  # The minimal buildfence-runner image only has iproute2 + sudo, which is
+  # insufficient for workflows that use JS-based actions like setup-node.
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run monitored workflow
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v /tmp:/tmp \
+            -v "${{ github.workspace }}:${{ github.workspace }}" \
+            -v "$(dirname $GITHUB_STEP_SUMMARY):$(dirname $GITHUB_STEP_SUMMARY)" \
+            -e GITHUB_WORKSPACE="${{ github.workspace }}" \
+            -e GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY}" \
+            -e GITHUB_OUTPUT="${GITHUB_OUTPUT}" \
+            -e INPUT_WORKFLOW_FILE="${{ github.workspace }}/.github/workflows/nodejs.yml" \
+            -e INPUT_POLICY_FILE="${{ github.workspace }}/nodejs/network-policy.yml" \
+            -e INPUT_MODE=monitor \
+            -e BUILDFENCE_PROXY_IMAGE="${BUILDFENCE_PROXY_IMAGE}" \
+            -e BUILDFENCE_RUNNER_IMAGE="${BUILDFENCE_RUNNER_IMAGE}" \
+            "$BUILDFENCE_IMAGE"
+
+      - name: Upload network monitor report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: network-monitor-report
+          path: /tmp/report/

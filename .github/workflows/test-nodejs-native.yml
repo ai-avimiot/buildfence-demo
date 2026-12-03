@@ -1,0 +1,54 @@
+name: "Test: Node.js — Native Proxy (Transparent)"
+
+# Requires ai-avimiot/buildfence@latest to be published. The action handles setup
+# AND teardown automatically (teardown runs as a post-step even on failure).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  nodejs-native-transparent:
+    name: "Node.js native proxy — transparent mode"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '20'
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: nfw-pip-${{ runner.os }}-mitmproxy
+
+      - name: BuildFence (transparent + DNS)
+        id: nfw
+        uses: ai-avimiot/buildfence/native-proxy/action@latest
+        with:
+          # No policy-file → auto-resolve .github/buildfence/common + per-pipeline
+          mode: monitor
+
+      - name: "curl httpbin.org (proxy-aware)"
+        run: curl -s https://httpbin.org/ip
+
+      - name: "node index.js (captured via iptables transparent proxy)"
+        working-directory: nodejs
+        run: node index.js || true
+
+      - name: "npm test"
+        working-directory: nodejs
+        run: npm test
+
+      - name: Results
+        if: always()
+        run: |
+          echo "Status: ${{ steps.nfw.outputs.status }}"
+          echo "Blocked: ${{ steps.nfw.outputs.blocked-count }}"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nodejs-native-transparent-report
+          path: /tmp/report/
